@@ -36,7 +36,7 @@ const mutations = [
   ["a merge with a query string is taken", "staff: a query string on a merge: status", "A02M_ACCEPT_REFUSED", page,
     'if (url.search !== "") {', "if (false) {"],
   ["the page takes any query", "staff: an unknown notice in the query: status", "A02M_ACCEPT_DENIED", page,
-    "url.searchParams.size === 1 && done !== null && Object.hasOwn(DONE, done)", "true"],
+    "url.searchParams.size === 2 && done !== null && Object.hasOwn(DONE, done) && merge !== null && UUID.test(merge)", "true"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 180_000 });

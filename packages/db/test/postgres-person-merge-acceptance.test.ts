@@ -121,10 +121,13 @@ async function ok(res: Response, label: string): Promise<string> {
   assert.equal(res.status, 200, `${label}: status`);
   return res.text();
 }
-async function merged(call: Call, persona: Persona, source: string, destination: string, label: string): Promise<void> {
+/** Merges, and returns the receipt address, which names the merge that was committed. */
+async function merged(call: Call, persona: Persona, source: string, destination: string, label: string): Promise<string> {
   const res = await call.post(persona, merge(source), { destination });
   assert.equal(res.status, 303, `${label}: status`);
-  assert.equal(res.headers.get("location"), `${merge(source)}?done=merged`, `${label}: back to the merge page, merged`);
+  const id = await liveMerge(source);
+  assert.equal(res.headers.get("location"), `${merge(source)}?done=merged&merge=${id}`, `${label}: back to the merge page, with the committed merge`);
+  return res.headers.get("location")!;
 }
 const liveMerge = async (source: string) => (await pool.query<{ id: string }>(
   "SELECT m.id FROM person_merges m JOIN account_pauses a ON a.id = m.pause_id WHERE m.source_principal_id = $1 AND m.undone_at IS NULL AND a.resumed_at IS NULL", [source])).rows[0]?.id;
@@ -149,11 +152,11 @@ test("A02M_ACCEPT_MERGE staff merge a duplicate into another account: it is paus
   assert.ok(open.includes(`<h1>Merge or restore ${esc(DUP_NAME)}</h1>`), "staff: the page names the duplicate, escaped");
   assert.ok(open.includes(`<form method="post" action="${esc(merge(dup))}"><h2>Merge this account into another</h2>`) && open.includes("No merges."), "staff: the merge form, and no merges yet");
   assert.equal((await call.get("dup", "/workspace")).status, 200, "the duplicate is signed in before the merge");
-  await merged(call, "staff", dup, keep, "staff merges the duplicate");
-  const page = await ok(await call.get("staff", `${merge(dup)}?done=merged`), "staff: the merged page");
+  const receipt = await merged(call, "staff", dup, keep, "staff merges the duplicate");
+  const page = await ok(await call.get("staff", receipt), "staff: the merged page");
   const id = await liveMerge(dup);
   assert.ok(id, "one live merge of the duplicate");
-  assert.ok(page.includes(`<section class="notice" role="status"><p>Account merged. It is paused: it cannot sign in and companies do not see it.</p></section>`), "staff: the merged notice");
+  assert.match(page, /<section class="notice" role="status"><p>Merged \d{1,2} [A-Z][a-z]{2} \d{4}, \d{2}:\d{2} Kuwait time\. It is paused: it cannot sign in and companies do not see it\.<\/p><\/section>/, "staff: the merged receipt");
   assert.ok(page.includes(`<h2 id="restore">Merged into ${link(keep, "Kareem Keep")}</h2>`) && page.includes(`<input type="hidden" name="merge" value="${id}">`), "staff: merged into Kareem, with the restore form for that merge");
   assert.ok(page.includes(`<li data-state="live"><strong>Merged</strong>: this account into ${link(keep, "Kareem Keep")}, by Staff One, `), "staff: the duplicate's history line");
   const other = await ok(await call.get("staff", merge(keep)), "staff: the kept account's merge page");
@@ -177,13 +180,13 @@ test("A02M_ACCEPT_RESTORE staff restore a merged account; a restore from a page 
   const first = (await liveMerge(dup))!;
   const restored = await call.post("staff", `${merge(dup)}/restore`, { merge: first });
   assert.equal(restored.status, 303, "staff restores: status");
-  assert.equal(restored.headers.get("location"), `${merge(dup)}?done=restored`, "staff restores: back to the merge page, restored");
+  assert.equal(restored.headers.get("location"), `${merge(dup)}?done=restored&merge=${first}`, "staff restores: back to the merge page, with the restored merge");
   const { rows: [row] } = await pool.query<{ undone_by: string; undone: boolean }>("SELECT undone_by, undone_at IS NOT NULL AS undone FROM person_merges WHERE id = $1", [first]);
   assert.deepEqual(row, { undone_by: who.staff, undone: true }, "the merge is marked undone by the staff member");
   assert.equal((await pool.query("SELECT 1 FROM account_pauses WHERE principal_id = $1 AND resumed_at IS NULL", [dup])).rowCount, 0, "the pause is resumed");
   assert.deepEqual((await pool.query("SELECT org_id, role, scope FROM grants WHERE principal_id = $1", [dup])).rows, [{ org_id: ROOT, role: "candidate", scope: "self" }], "the grant is given back");
-  const page = await ok(await call.get("staff", `${merge(dup)}?done=restored`), "staff: the restored page");
-  assert.ok(page.includes("Account restored. It can sign in again") && page.includes("<h2>Merge this account into another</h2>"), "staff: the restored notice, and the merge form again");
+  const page = await ok(await call.get("staff", `${merge(dup)}?done=restored&merge=${first}`), "staff: the restored page");
+  assert.ok(/<p>Restored [^<]+ Kuwait time\. It can sign in again/.test(page) && page.includes("<h2>Merge this account into another</h2>"), "staff: the restored notice, and the merge form again");
   assert.ok(page.includes(`<li data-state="undone"><strong>Restored</strong>: this account into ${link(keep, "Kamal Keep")}, by Staff One, `) && page.includes(". Restored by Staff One, "), "staff: the history line shows the restore");
   // A restore form from before a later merge names the old merge: nothing changes and the later merge stands.
   await merged(call, "staff", dup, keep, "staff merges again");

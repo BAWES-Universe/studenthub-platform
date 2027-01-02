@@ -9,6 +9,7 @@ import { openPersonDocument, personDocuments } from "../person-documents.js";
 import { handleCivilIdReview } from "../civil-id-review-http.js";
 import { writeNotFound } from "../shell/error-pages.js";
 export { personLifecycleRoute } from "../person-lifecycle.js";
+export { personProfileStaffEditRoute } from "../person-profile-staff-edit.js";
 export { personMergeRoute } from "../person-merge.js";
 
 const sessionCookie=(value:string|undefined)=>value?.split(";").map(x=>x.trim()).find(x=>x.startsWith("__Host-studenthub_session="))?.slice(26);
